@@ -1,0 +1,12 @@
+bundle:
+  name: unimelb_compass
+
+workspace:
+  profile: UNIMELB_COMPASS
+
+targets:
+  dev:
+    default: true
+    mode: development
+    workspace:
+      host: https://dbc-cf082293-6abc.cloud.databricks.com/
