@@ -11,10 +11,13 @@ industry landscape.
 
 ## Data and architecture
 
-```text
-UniMelb Handbook +----\
-OpenAlex --------+-----+--> Raw ingestion --> Curated Delta tables --> App
-City of Melbourne+----/
+```mermaid
+flowchart LR
+    H[UniMelb Handbook] --> I[Raw ingestion]
+    O[OpenAlex] --> I
+    C[City of Melbourne CLUE] --> I
+    I --> D[Delta tables]
+    D --> A[Exploration app]
 ```
 
 - **Handbook:** subject codes, prerequisites, semester offerings, contact
@@ -28,27 +31,39 @@ City of Melbourne+----/
 
 ## Implemented
 
-- A bounded OpenAlex ingestion command fetches a page of up to 100 University
-  of Melbourne works and preserves the raw API response.
-- A Databricks loader writes raw works to Unity Catalog Delta table
-  `workspace.default.openalex_works_raw`. It uses parameterized SQL and merges
-  by OpenAlex work ID so rerunning a batch does not duplicate records.
+- OpenAlex supports resumable cursor pagination for the rolling five-year
+  University of Melbourne publication window. The full backfill requires a
+  free OpenAlex API key in the local, Git-ignored `.env` file.
+- CLUE's 2024 export is filtered to Parkville and Melbourne CBD. All 11,197
+  records are loaded into `workspace.default.melb_clue_establishments_raw` with
+  CC BY 4.0 attribution.
+- Raw OpenAlex pages load into `workspace.default.openalex_works_5y_raw` with
+  parameterized SQL and an idempotent merge by work ID. The initial three-work
+  test batch remains in `workspace.default.openalex_works_raw`.
+- The Handbook scraper starts with 12 priority undergraduate subjects across
+  computing, software, mathematics, and data. It opens subject print pages
+  directly by code, checks `robots.txt`, waits two seconds between pages, and
+  stops if access is denied.
+- Handbook JSONL manifests upsert into
+  `workspace.default.handbook_subjects_raw` by year and subject code, retaining
+  the latest content hash and raw record.
 - Databricks Asset Bundles deploy the project to a development workspace.
-- Local tests cover the fetch request and Delta merge behavior.
+- Local tests cover source filters, paging, Handbook extraction, and idempotent
+  Delta merges.
 
-The small initial OpenAlex query can run without an API key. The current
-ingester fetches one page; it does not yet implement multi-page extraction.
+The scraper writes Handbook records and content-addressed HTML snapshots
+locally under `data/raw/handbook/2027`. The JSONL manifest can be merged into
+Unity Catalog with the Handbook loader.
 
 ## Technology
 
-Python, Databricks Asset Bundles, Databricks SDK, Unity Catalog, Delta Lake,
-OpenAlex API, and pytest.
+Python, Playwright, Beautiful Soup, Databricks Asset Bundles, Databricks SDK,
+Unity Catalog, Delta Lake, OpenAlex API, and pytest.
 
-## Roadmap
+## Next
 
-- Add UniMelb Handbook subject ingestion and parser tests.
-- Add CLUE business ingestion with attribution and licensing carried through
-  derived data.
+- Complete the five-year OpenAlex backfill.
+- Load Handbook snapshots into Unity Catalog and compare historical changes.
 - Build normalized Silver tables and curated Gold joins across subjects,
   research, and place-based industry data.
 - Develop the searchable student-facing application.
@@ -61,6 +76,35 @@ python -m pytest
 python -m ruff check .
 ```
 
-Running the Databricks loader or deploying requires an authenticated local
-Databricks CLI profile and an available SQL warehouse. Credentials and
-workspace-specific settings are kept out of the repository.
+For the OpenAlex backfill, copy `.env.example` to `.env`, add your free API key,
+and run:
+
+```powershell
+python -m ingest.fetch_openalex --all
+$runDir = Get-ChildItem data\raw\openalex\from-* -Directory |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1 -ExpandProperty FullName
+python -m ingest.load_openalex_to_delta $runDir `
+    --warehouse-id "your-warehouse-id" `
+    --profile UNIMELB_COMPASS
+```
+
+Install Chromium once, then scrape the priority subjects:
+
+```powershell
+python -m playwright install chromium
+python -m ingest.fetch_handbook --year 2027
+python -m ingest.load_handbook_to_delta `
+    data\raw\handbook\2027\subjects.jsonl `
+    --warehouse-id "your-warehouse-id" `
+    --profile UNIMELB_COMPASS
+```
+
+The Handbook scraper waits two seconds between navigations by default. Select
+individual priority subjects with `--subject-codes COMP10001 MAST10005`.
+
+Do not commit `.env`.
+
+Running Databricks loaders requires an authenticated local Databricks CLI
+profile and an available SQL warehouse. Credentials and workspace-specific
+settings are kept out of the repository.

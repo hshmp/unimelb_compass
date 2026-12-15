@@ -9,7 +9,10 @@ description = "A data platform for exploring UniMelb subjects, research, and Mel
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "beautifulsoup4>=4.12",
     "databricks-sdk>=0.50",
+    "playwright>=1.47",
+    "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]

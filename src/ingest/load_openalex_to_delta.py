@@ -8,7 +8,7 @@ from typing import cast
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import StatementParameterListItem
 
-TABLE_NAME = "workspace.default.openalex_works_raw"
+TABLE_NAME = "workspace.default.openalex_works_5y_raw"
 DEFAULT_PROFILE = "UNIMELB_COMPASS"
 MAX_WORKS_PER_BATCH = 100
 
@@ -28,6 +28,61 @@ def load_openalex_file(input_path: Path, warehouse_id: str, profile: str) -> int
         ValueError: If the response does not contain unique OpenAlex work IDs.
         RuntimeError: If a Databricks SQL statement does not succeed.
     """
+    rows = _read_rows(input_path)
+    if not rows:
+        return 0
+
+    client = WorkspaceClient(profile=profile)
+    _create_table(client, warehouse_id)
+    _merge_rows(client, warehouse_id, rows)
+    return len(rows)
+
+
+def load_openalex_directory(input_dir: Path, warehouse_id: str, profile: str) -> int:
+    """Merge completed OpenAlex page files from a cursor backfill.
+
+    Args:
+        input_dir: Directory containing saved OpenAlex page JSON files.
+        warehouse_id: ID of an existing SQL warehouse.
+        profile: Databricks CLI authentication profile.
+
+    Returns:
+        Number of works merged.
+
+    Raises:
+        FileNotFoundError: If the directory has no page files.
+        ValueError: If a page contains invalid or duplicate work IDs.
+        RuntimeError: If a Databricks SQL statement does not succeed.
+    """
+    checkpoint_path = input_dir / "checkpoint.json"
+    if checkpoint_path.exists():
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if not isinstance(checkpoint, dict) or not checkpoint.get("complete"):
+            raise ValueError("OpenAlex backfill is incomplete; finish fetching before loading")
+
+    page_files = sorted(input_dir.glob("works-page-*.json"))
+    if not page_files:
+        raise FileNotFoundError(f"No OpenAlex page files found in {input_dir}")
+    if checkpoint_path.exists():
+        expected_pages = checkpoint.get("next_page", 1) - 1
+        if len(page_files) != expected_pages:
+            raise ValueError(
+                f"Expected {expected_pages} OpenAlex page files, found {len(page_files)}"
+            )
+
+    client = WorkspaceClient(profile=profile)
+    _create_table(client, warehouse_id)
+    count = 0
+    for page_file in page_files:
+        rows = _read_rows(page_file)
+        if rows:
+            _merge_rows(client, warehouse_id, rows)
+            count += len(rows)
+    return count
+
+
+def _read_rows(input_path: Path) -> list[tuple[str, str]]:
+    """Validate a saved OpenAlex response and serialize its work records."""
     with input_path.open(encoding="utf-8") as input_file:
         payload = json.load(input_file)
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
@@ -46,11 +101,11 @@ def load_openalex_file(input_path: Path, warehouse_id: str, profile: str) -> int
             raise ValueError(f"OpenAlex work IDs must be non-empty and unique: {work_id!r}")
         seen_ids.add(work_id)
         rows.append((work_id, json.dumps(work, ensure_ascii=False, separators=(",", ":"))))
+    return rows
 
-    if not rows:
-        return 0
 
-    client = WorkspaceClient(profile=profile)
+def _create_table(client: WorkspaceClient, warehouse_id: str) -> None:
+    """Create the raw OpenAlex Delta table if needed."""
     _execute_statement(
         client,
         warehouse_id,
@@ -61,6 +116,13 @@ def load_openalex_file(input_path: Path, warehouse_id: str, profile: str) -> int
 ) USING DELTA""",
     )
 
+
+def _merge_rows(
+    client: WorkspaceClient,
+    warehouse_id: str,
+    rows: list[tuple[str, str]],
+) -> None:
+    """Merge one validated page of OpenAlex records."""
     source_queries: list[str] = []
     parameters: list[StatementParameterListItem] = []
     for index, (work_id, raw_json) in enumerate(rows):
@@ -93,7 +155,6 @@ WHEN MATCHED THEN UPDATE SET
 WHEN NOT MATCHED THEN INSERT (work_id, retrieved_at, raw_json)
   VALUES (source.work_id, CURRENT_TIMESTAMP(), source.raw_json)"""
     _execute_statement(client, warehouse_id, merge_statement, parameters)
-    return len(rows)
 
 
 def _execute_statement(
@@ -122,14 +183,21 @@ def _execute_statement(
 
 
 def main() -> None:
-    """Load one saved OpenAlex response into the configured Delta table."""
+    """Load one OpenAlex response or a completed cursor backfill."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="Path to a raw OpenAlex response JSON file")
+    parser.add_argument(
+        "input",
+        type=Path,
+        help="Path to a response JSON file or completed backfill directory",
+    )
     parser.add_argument("--warehouse-id", required=True, help="Existing SQL warehouse ID")
     parser.add_argument("--profile", default=DEFAULT_PROFILE, help="Databricks CLI profile")
     args = parser.parse_args()
 
-    count = load_openalex_file(args.input, args.warehouse_id, args.profile)
+    if args.input.is_dir():
+        count = load_openalex_directory(args.input, args.warehouse_id, args.profile)
+    else:
+        count = load_openalex_file(args.input, args.warehouse_id, args.profile)
     print(f"Merged {count} works into {TABLE_NAME}")
 
 
